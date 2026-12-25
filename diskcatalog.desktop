@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Catalog
+GenericName=Disk Catalogue
+Comment=Catalogue disks and search them even when they are unplugged
+Exec=diskcatalog
+Icon=drive-multidisk
+Terminal=false
+Categories=Utility;Archiving;Qt;
+Keywords=catalog;catalogue;disk;offline;search;index;
