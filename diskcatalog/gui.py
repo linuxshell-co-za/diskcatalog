@@ -2,6 +2,7 @@
 looks at home on GNOME, XFCE, Cinnamon, MATE and others too."""
 from __future__ import annotations
 
+import html as htmlmod
 import os
 import subprocess
 import sys
@@ -17,7 +18,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 from PySide6.QtCore import QMimeDatabase
 
-from . import APP_NAME, __version__, db
+from . import APP_NAME, __version__, db, media
+from .media_ui import (GenreDialog, LookupThread, MatchDialog, SettingsDialog,
+                       open_tmdb_page, tmdb_client)
 from .scanner import ScanCancelled, find_existing, scan
 from .util import fmt_time, human_size, parse_size
 from .volumes import current_location, list_mounts, mount_for_path, mounted_uuids
@@ -69,8 +72,8 @@ class Icons:
 
 # ---------------------------------------------------------------- file table
 class FileModel(QAbstractTableModel):
-    BROWSE_COLS = ["Name", "Size", "Modified", "Type"]
-    SEARCH_COLS = ["Name", "Size", "Modified", "Type", "Volume", "Folder"]
+    BROWSE_COLS = ["Name", "Size", "Modified", "Type", "Genres"]
+    SEARCH_COLS = ["Name", "Size", "Modified", "Type", "Genres", "Volume", "Folder"]
 
     def __init__(self, catalog: db.Catalog, icons: Icons):
         super().__init__()
@@ -89,7 +92,14 @@ class FileModel(QAbstractTableModel):
         self.rows = list(rows)
         self.search_mode = search_mode
         self.vol_names = {v["id"]: v["name"] for v in self.catalog.volumes()}
+        self.genres = self.catalog.genres_for_files(r["id"] for r in self.rows)
         self.endResetModel()
+
+    def refresh_genres(self):
+        self.genres = self.catalog.genres_for_files(r["id"] for r in self.rows)
+        if self.rows:
+            c = self.cols.index("Genres")
+            self.dataChanged.emit(self.index(0, c), self.index(len(self.rows) - 1, c))
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -120,10 +130,14 @@ class FileModel(QAbstractTableModel):
                 return self.vol_names.get(r["volume_id"], "?")
             if col == "Folder":
                 return "/" + self.catalog.dir_path(r["parent_id"])
+            if col == "Genres":
+                return ", ".join(self.genres.get(r["id"], ()))
         elif role == Qt.DecorationRole and col == "Name":
             return self.icons.for_row(r)
         elif role == Qt.TextAlignmentRole and col == "Size":
             return int(Qt.AlignRight | Qt.AlignVCenter)
+        elif role == Qt.ToolTipRole and col == "Genres":
+            return ", ".join(self.genres.get(r["id"], ())) or None
         elif role == Qt.ToolTipRole and col in ("Name", "Folder"):
             return self.catalog.entry_path(r)
         elif role == ROLE:
@@ -139,6 +153,8 @@ class FileModel(QAbstractTableModel):
             "Type": lambda r: (r["kind"] != db.KIND_DIR, r["ext"] or ""),
             "Volume": lambda r: self.vol_names.get(r["volume_id"], "").lower(),
             "Folder": lambda r: self.catalog.dir_path(r["parent_id"]).lower(),
+            "Genres": lambda r: (not self.genres.get(r["id"]),
+                                 ", ".join(self.genres.get(r["id"], ())).lower()),
         }
         self.layoutAboutToBeChanged.emit()
         self.rows.sort(key=keys[col], reverse=(order == Qt.DescendingOrder))
@@ -284,17 +300,36 @@ class MainWindow(QMainWindow):
                             "Remove the volume from the catalogue (the disk is not touched)")
         self.a_open_db = act("Open Catalogue…", "document-open", self.choose_catalog, "Ctrl+O")
         self.a_new_db = act("New Catalogue…", "document-new", self.new_catalog)
+        self.a_genres = act("Genres…", "tag", self.edit_genres, "Ctrl+G",
+                            "Set genres for the selected files")
+        self.a_identify = act("Identify Movie…", "search", self.identify_movie, "Ctrl+I",
+                              "Find the selected movie on TMDb")
+        self.a_lookup = act("Look Up Movies", "video-x-generic", self.lookup_movies, None,
+                            "Get genres, ratings and plots from TMDb for the movies on the "
+                            "selected volume")
+        self.a_review = act("Review Matches…", "dialog-question", self.review_matches, None,
+                            "Confirm movies TMDb could not identify with certainty")
+        self.a_settings = act("Settings…", "configure", self.settings_dialog)
+        self.a_hide_junk = QAction("Hide macOS ._ Files", self, checkable=True)
+        self.a_hide_junk.setToolTip("Hide the ._name and .DS_Store files macOS leaves on disks")
+        self.a_hide_junk.setChecked(self.settings.value("hide_junk", True, type=bool))
+        self.a_hide_junk.toggled.connect(self.toggle_junk)
         self.a_about = act("About", "help-about", self.about)
         self.a_quit = act("Quit", "application-exit", self.close, "Ctrl+Q")
-        for a in (self.a_scan, self.a_rescan, self.a_rename, self.a_delete):
-            tb.addAction(a)
+        for a in (self.a_scan, self.a_rescan, self.a_rename, self.a_delete, None,
+                  self.a_lookup, self.a_genres):
+            tb.addSeparator() if a is None else tb.addAction(a)
 
         m = self.menuBar().addMenu("&Catalogue")
-        for a in (self.a_new_db, self.a_open_db, None, self.a_quit):
+        for a in (self.a_new_db, self.a_open_db, None, self.a_settings, None, self.a_quit):
             m.addSeparator() if a is None else m.addAction(a)
         m = self.menuBar().addMenu("&Volume")
         for a in (self.a_scan, self.a_rescan, None, self.a_rename, self.a_notes, self.a_delete):
             m.addSeparator() if a is None else m.addAction(a)
+        m = self.menuBar().addMenu("&Movies")
+        for a in (self.a_lookup, self.a_review, None, self.a_genres, self.a_identify):
+            m.addSeparator() if a is None else m.addAction(a)
+        self.menuBar().addMenu("V&iew").addAction(self.a_hide_junk)
         self.menuBar().addMenu("&Help").addAction(self.a_about)
 
         # search bar
@@ -304,7 +339,7 @@ class MainWindow(QMainWindow):
         sbar = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setPlaceholderText(
-            'Search all disks…   e.g.  holiday 2019   "exact phrase"   *.mkv   ext:jpg,png')
+            'Search all disks…   e.g.  holiday 2019   "exact phrase"   *.mkv   genre:comedy')
         self.search.setClearButtonEnabled(True)
         self.search.addAction(QIcon.fromTheme("edit-find"), QLineEdit.LeadingPosition)
         self.search.textChanged.connect(lambda _: self.search_timer.start())
@@ -316,15 +351,18 @@ class MainWindow(QMainWindow):
         self.f_kind.addItem("Files & folders", None)
         self.f_kind.addItem("Files only", db.KIND_FILE)
         self.f_kind.addItem("Folders only", db.KIND_DIR)
+        self.f_genre = QComboBox()
+        self.f_genre.setMinimumWidth(150)
+        self.f_genre.setToolTip("Only show items with this genre")
         self.f_min = QLineEdit(placeholderText="min size (e.g. 700M)")
         self.f_min.setMaximumWidth(150)
         self.f_max = QLineEdit(placeholderText="max size")
         self.f_max.setMaximumWidth(110)
-        for w in (self.f_volume, self.f_kind):
+        for w in (self.f_volume, self.f_kind, self.f_genre):
             w.currentIndexChanged.connect(lambda _: self.search_timer.start())
         for w in (self.f_min, self.f_max):
             w.textChanged.connect(lambda _: self.search_timer.start())
-        for w in (self.f_volume, self.f_kind, self.f_min, self.f_max):
+        for w in (self.f_volume, self.f_kind, self.f_genre, self.f_min, self.f_max):
             sbar.addWidget(w)
         outer.addLayout(sbar)
 
@@ -374,6 +412,8 @@ class MainWindow(QMainWindow):
         self.catalog = db.Catalog(path)
         self.model = FileModel(self.catalog, self.icons)
         self.table.setModel(self.model)
+        self.table.selectionModel().selectionChanged.connect(self._table_selected)
+        self.catalog.hide_junk = self.a_hide_junk.isChecked()
         self.settings.setValue("last_db", str(path))
         self.setWindowTitle(f"{APP_NAME} — {os.path.basename(path)}")
         self.reload_volumes()
@@ -414,6 +454,7 @@ class MainWindow(QMainWindow):
         i = self.f_volume.findData(cur_filter)
         self.f_volume.setCurrentIndex(max(i, 0))
         self.f_volume.blockSignals(False)
+        self.refresh_genre_filter()
         if self.tree.currentItem() is None and self.tree.topLevelItemCount():
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
         if not self.tree.topLevelItemCount():
@@ -490,7 +531,8 @@ class MainWindow(QMainWindow):
 
     def _fit_columns(self):
         h = self.table.horizontalHeader()
-        widths = [260, 85, 125, 130, 120] if self.model.search_mode else [380, 100, 130]
+        widths = ([260, 85, 125, 120, 170, 120] if self.model.search_mode
+                  else [380, 100, 130, 130, 200])
         for c, wdt in enumerate(widths):
             h.resizeSection(c, wdt)
 
@@ -548,7 +590,7 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- search
     def search_active(self) -> bool:
         return bool(self.search.text().strip() or self.f_min.text().strip()
-                    or self.f_max.text().strip())
+                    or self.f_max.text().strip() or self.f_genre.currentData())
 
     def run_search(self):
         self.search_timer.stop()
@@ -562,6 +604,8 @@ class MainWindow(QMainWindow):
             kind=self.f_kind.currentData(),
             min_size=parse_size(self.f_min.text()),
             max_size=parse_size(self.f_max.text()),
+            genres=(self.f_genre.currentData(),) if self.f_genre.currentData() else (),
+            hide_junk=self.a_hide_junk.isChecked(),
         )
         rows = self.catalog.search(self.search.text(), f)
         self.table.setSortingEnabled(False)
@@ -637,6 +681,14 @@ class MainWindow(QMainWindow):
             menu.addAction(QIcon.fromTheme("go-jump"), "Go to containing folder", lambda: (
                 self.search.clear(), self.select_dir(row["volume_id"], row["parent_id"])))
         menu.addSeparator()
+        menu.addAction(self.a_genres)
+        if media.is_video(row):
+            menu.addAction(self.a_identify)
+        m = self.catalog.media_for_file(row)
+        if m and m["tmdb_id"]:
+            menu.addAction(QIcon.fromTheme("internet-web-browser"), "Open on TMDb",
+                           lambda: open_tmdb_page(m["tmdb_id"]))
+        menu.addSeparator()
         menu.addAction(QIcon.fromTheme("edit-copy"), "Copy path", lambda: self._copy_path(row))
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
@@ -649,8 +701,9 @@ class MainWindow(QMainWindow):
         if self.tree.itemAt(pos) is None:
             return
         menu = QMenu(self)
-        for a in (self.a_rescan, self.a_rename, self.a_notes, self.a_delete):
-            menu.addAction(a)
+        for a in (self.a_rescan, self.a_rename, self.a_notes, self.a_delete, None,
+                  self.a_lookup, self.a_review):
+            menu.addSeparator() if a is None else menu.addAction(a)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------- scanning
@@ -737,6 +790,154 @@ class MainWindow(QMainWindow):
                 "catalogue?<br><br>Nothing on the disk itself is touched.") == QMessageBox.Yes:
             self.catalog.delete_volume(vid)
             self.reload_volumes()
+
+    # ------------------------------------------------------- movies/genres
+    def selected_rows(self) -> list:
+        return [self._row_at(i) for i in self.table.selectionModel().selectedRows()]
+
+    def refresh_genre_filter(self):
+        cur = self.f_genre.currentData()
+        self.f_genre.blockSignals(True)
+        self.f_genre.clear()
+        self.f_genre.addItem("All genres", None)
+        for name, n in self.catalog.used_genres():
+            self.f_genre.addItem(f"{name} ({n})", name)
+        i = self.f_genre.findData(cur)
+        self.f_genre.setCurrentIndex(max(i, 0))
+        self.f_genre.blockSignals(False)
+
+    def genres_changed(self):
+        self.model.refresh_genres()
+        self.refresh_genre_filter()
+        if self.f_genre.currentData():
+            self.run_search()
+        self._table_selected()
+
+    def edit_genres(self):
+        rows = self.selected_rows()
+        if not rows:
+            QMessageBox.information(self, "Genres", "Select one or more files first.")
+            return
+        if GenreDialog(self, self.catalog, rows).exec():
+            self.genres_changed()
+
+    def identify_movie(self):
+        rows = [r for r in self.selected_rows() if r["kind"] == db.KIND_FILE]
+        if not rows:
+            QMessageBox.information(self, "Identify Movie", "Select a movie file first.")
+            return
+        client = tmdb_client(self)
+        if client:
+            dlg = MatchDialog(self, self.catalog, client, rows[:1])
+            dlg.changed.connect(self.genres_changed)
+            dlg.exec()
+
+    def review_matches(self):
+        vid = self.selected_volume_id()
+        q = ("SELECT f.* FROM media m JOIN files f ON f.id = m.file_id "
+             "WHERE m.lookup_status IN ('uncertain', 'nomatch')")
+        params = []
+        if vid is not None:
+            q += " AND m.volume_id=?"
+            params.append(vid)
+        rows = self.catalog.con.execute(
+            q + " ORDER BY m.lookup_status DESC, f.name COLLATE NOCASE", params).fetchall()
+        if not rows:
+            QMessageBox.information(self, "Review Matches",
+                                    "Nothing to review: every movie looked up so far was "
+                                    "identified (or marked as not a movie).")
+            return
+        client = tmdb_client(self)
+        if client:
+            dlg = MatchDialog(self, self.catalog, client, rows,
+                              title=f"Review Matches — {len(rows)} to check")
+            dlg.changed.connect(self.genres_changed)
+            dlg.exec()
+
+    def lookup_movies(self):
+        vid = self.selected_volume_id()
+        v = self.catalog.volume(vid) if vid else None
+        if not v:
+            return
+        client = tmdb_client(self)
+        if not client:
+            return
+        prog = QProgressDialog("Looking up movies on TMDb…", "Cancel", 0, 0, self)
+        prog.setWindowTitle(f"Look Up Movies — {v['name']}")
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumWidth(520)
+        prog.setMinimumDuration(0)
+        th = LookupThread(str(self.catalog.path), client, volume_id=vid)
+
+        def progress(i, n, name):
+            prog.setMaximum(n)
+            prog.setValue(i)
+            prog.setLabelText(f"{i:,} of {n:,}\n{name[:80]}")
+
+        def done(st):
+            prog.reset()
+            self.genres_changed()
+            if st["total"] == 0:
+                QMessageBox.information(self, "Look Up Movies",
+                                        f"No new movies to look up on {v['name']}.")
+                return
+            msg = (f"<b>{st['matched']}</b> identified, <b>{st['uncertain']}</b> need "
+                   f"checking, <b>{st['nomatch']}</b> not found, <b>{st['skipped']}</b> "
+                   "TV episodes skipped.")
+            if st.get("cancelled"):
+                msg = "Stopped early. " + msg
+            if st["uncertain"] or st["nomatch"]:
+                if QMessageBox.question(self, "Look Up Movies",
+                                        msg + "<br><br>Review the uncertain ones now?"
+                                        ) == QMessageBox.Yes:
+                    self.review_matches()
+            else:
+                QMessageBox.information(self, "Look Up Movies", msg)
+
+        def failed(err):
+            prog.reset()
+            self.genres_changed()
+            QMessageBox.warning(self, "Look Up Movies", err)
+
+        th.progress.connect(progress)
+        th.done.connect(done)
+        th.failed.connect(failed)
+        prog.canceled.connect(th.cancel)
+        self.lookup_thread = th
+        th.start()
+
+    def settings_dialog(self):
+        SettingsDialog(self).exec()
+
+    def toggle_junk(self, on: bool):
+        self.settings.setValue("hide_junk", on)
+        self.catalog.hide_junk = on
+        if self.search_active():
+            self.run_search()
+        elif self.current_dir:
+            self.show_dir(*self.current_dir)
+
+    def _table_selected(self, *_):
+        rows = self.selected_rows() if self.table.selectionModel() else []
+        m = self.catalog.media_for_file(rows[0]) if len(rows) == 1 else None
+        if not m or not (m["title"] or m["manual_genres"]):
+            self._show_info()
+            return
+        genres = ", ".join(self.catalog.effective_genres(m["id"])) or "—"
+        own = " <span style='color:gray'>(set by you)</span>" if m["manual_genres"] else ""
+        html = ""
+        if m["title"]:
+            html += f"<b style='font-size:large'>{htmlmod.escape(m['title'])}</b>"
+            if m["year"]:
+                html += f" ({m['year']})"
+            if m["rating"]:
+                html += f"<br>★ {m['rating']:.1f} / 10"
+        else:
+            html += f"<b>{htmlmod.escape(rows[0]['name'])}</b>"
+        html += f"<br><span style='color:gray'>Genres:</span> {genres}{own}"
+        if m["overview"]:
+            html += f"<br><br>{htmlmod.escape(m['overview'])}"
+        self.info.setText(html)
 
     def about(self):
         QMessageBox.about(self, APP_NAME,

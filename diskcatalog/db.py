@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 KIND_FILE = 0
 KIND_DIR = 1
@@ -65,7 +65,61 @@ CREATE INDEX IF NOT EXISTS idx_files_size   ON files(size);
 CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
     name, tokenize = 'trigram case_sensitive 0'
 );
+
+-- Information about a file or folder that must survive rescans (rescans
+-- rebuild `files`). Linked by its path inside the volume; file_id points at
+-- the current files row and is refreshed by every scan (NULL if it vanished).
+CREATE TABLE IF NOT EXISTS media (
+    id            INTEGER PRIMARY KEY,
+    volume_id     INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+    rel_path      TEXT NOT NULL,
+    file_id       INTEGER,
+    title         TEXT,
+    year          INTEGER,
+    tmdb_id       INTEGER,
+    rating        REAL,
+    overview      TEXT,
+    poster_path   TEXT,
+    lookup_status TEXT,      -- matched / uncertain / nomatch / skipped / error
+    candidates    TEXT,      -- JSON list of possible matches when uncertain
+    looked_up_at  REAL,
+    manual_genres INTEGER NOT NULL DEFAULT 0,  -- 1: user-chosen genres override others
+    UNIQUE(volume_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_media_file ON media(file_id);
+
+CREATE TABLE IF NOT EXISTS genres (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+
+CREATE TABLE IF NOT EXISTS media_genres (
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    genre_id INTEGER NOT NULL REFERENCES genres(id) ON DELETE CASCADE,
+    source   TEXT NOT NULL,  -- 'manual' or 'tmdb'
+    PRIMARY KEY (media_id, genre_id, source)
+);
+
+-- The genres that count: the user's own choice if they made one, otherwise
+-- what was looked up.
+CREATE VIEW IF NOT EXISTS effective_genres AS
+    SELECT mg.media_id, m.file_id, g.id AS genre_id, g.name
+    FROM media_genres mg
+    JOIN media m  ON m.id = mg.media_id
+    JOIN genres g ON g.id = mg.genre_id
+    WHERE (m.manual_genres = 1 AND mg.source = 'manual')
+       OR (m.manual_genres = 0 AND mg.source <> 'manual');
 """
+
+# TMDb's movie genres, so the genre editor has a sensible list from the start.
+DEFAULT_GENRES = (
+    "Action", "Adventure", "Animation", "Comedy", "Crime", "Documentary", "Drama",
+    "Family", "Fantasy", "History", "Horror", "Music", "Mystery", "Romance",
+    "Science Fiction", "TV Movie", "Thriller", "War", "Western",
+)
+
+# macOS leaves these on disks it touches; they are not real files.
+JUNK_SQL = "(f.name NOT LIKE '.\\_%' ESCAPE '\\' AND f.name <> '.DS_Store')"
 
 
 def default_db_path() -> Path:
@@ -83,9 +137,11 @@ def connect(path: str | os.PathLike) -> sqlite3.Connection:
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
     con.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
         (str(SCHEMA_VERSION),),
     )
+    con.executemany("INSERT OR IGNORE INTO genres(name) VALUES(?)",
+                    [(g,) for g in DEFAULT_GENRES])
     con.commit()
     return con
 
@@ -97,6 +153,8 @@ class SearchFilters:
     min_size: int | None = None
     max_size: int | None = None
     extensions: tuple[str, ...] = ()  # lower-case, without dot
+    genres: tuple[str, ...] = ()     # every one must match (prefix, any case)
+    hide_junk: bool = True
     limit: int = 5000
 
 
@@ -107,6 +165,7 @@ class Catalog:
         self.path = Path(path)
         self.con = connect(self.path)
         self._path_cache: dict[int, str] = {}
+        self.hide_junk = True
 
     def close(self):
         self.con.close()
@@ -132,6 +191,7 @@ class Catalog:
                 "DELETE FROM files_fts WHERE rowid IN (SELECT id FROM files WHERE volume_id=?)",
                 (volume_id,),
             )
+            self.con.execute("DELETE FROM media WHERE volume_id=?", (volume_id,))
             self.con.execute("DELETE FROM files WHERE volume_id=?", (volume_id,))
             self.con.execute("DELETE FROM volumes WHERE id=?", (volume_id,))
         self._path_cache.clear()
@@ -144,9 +204,11 @@ class Catalog:
 
     # --------------------------------------------------------------- browsing
     def children(self, parent_id: int, dirs_only: bool = False) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM files WHERE parent_id=?"
+        sql = "SELECT * FROM files f WHERE parent_id=?"
         if dirs_only:
             sql += " AND kind=1"
+        if self.hide_junk:
+            sql += " AND " + JUNK_SQL
         sql += " ORDER BY kind<>1, name COLLATE NOCASE"
         return self.con.execute(sql, (parent_id,)).fetchall()
 
@@ -194,16 +256,18 @@ class Catalog:
         """Search names. Every whitespace-separated term must appear in the name
         (case-insensitive substring). Quote a phrase to keep spaces in it."""
         f = f or SearchFilters()
-        terms, exts = [], list(f.extensions)
+        terms, exts, genres = [], list(f.extensions), list(f.genres)
         for t in _split_terms(text):
             low = t.lower()
-            if low.startswith("ext:"):          # ext:mkv,mp4
+            if low.startswith("genre:") and len(low) > 6:   # genre:horror
+                genres.append(t[6:])
+            elif low.startswith("ext:"):          # ext:mkv,mp4
                 exts += [e.strip(". ") for e in low[4:].split(",") if e.strip(". ")]
             elif low.startswith("*.") and "*" not in low[2:] and len(low) > 2:  # *.mkv
                 exts.append(low[2:])
             else:
                 terms.append(t.strip("*") if t.strip("*") else t)
-        f = SearchFilters(**{**f.__dict__, "extensions": tuple(exts)})
+        f = SearchFilters(**{**f.__dict__, "extensions": tuple(exts), "genres": tuple(genres)})
         where, params = [], []
         join_fts = False
         fts_terms = [t for t in terms if len(t) >= 3]
@@ -230,6 +294,12 @@ class Catalog:
         if f.extensions:
             where.append("f.ext IN (%s)" % ",".join("?" * len(f.extensions)))
             params.extend(f.extensions)
+        for g in f.genres:
+            where.append("f.id IN (SELECT file_id FROM effective_genres "
+                         "WHERE name LIKE ? ESCAPE '\\')")
+            params.append(_like_escape(g) + "%")
+        if f.hide_junk:
+            where.append(JUNK_SQL)
         where.append("f.parent_id IS NOT NULL")  # hide volume roots
         sql = "SELECT f.* FROM files f"
         if join_fts:
@@ -238,6 +308,71 @@ class Catalog:
         sql += " ORDER BY f.name COLLATE NOCASE LIMIT ?"
         params.append(f.limit)
         return self.con.execute(sql, params).fetchall()
+
+
+    # ----------------------------------------------------------- media/genres
+    def all_genres(self) -> list[str]:
+        return [r[0] for r in self.con.execute(
+            "SELECT name FROM genres ORDER BY name COLLATE NOCASE")]
+
+    def used_genres(self) -> list[tuple[str, int]]:
+        """Genres in use, with how many files have them."""
+        return [(r[0], r[1]) for r in self.con.execute(
+            "SELECT name, COUNT(DISTINCT file_id) FROM effective_genres "
+            "WHERE file_id IS NOT NULL GROUP BY genre_id ORDER BY name COLLATE NOCASE")]
+
+    def genres_for_files(self, file_ids) -> dict[int, list[str]]:
+        out: dict[int, list[str]] = {}
+        ids = list(file_ids)
+        for i in range(0, len(ids), 900):
+            chunk = ids[i:i + 900]
+            for fid, name in self.con.execute(
+                    "SELECT file_id, name FROM effective_genres WHERE file_id IN (%s) "
+                    "ORDER BY name COLLATE NOCASE" % ",".join("?" * len(chunk)), chunk):
+                out.setdefault(fid, []).append(name)
+        return out
+
+    def media_for_file(self, row, create: bool = False) -> sqlite3.Row | None:
+        m = self.con.execute("SELECT * FROM media WHERE file_id=?", (row["id"],)).fetchone()
+        if m or not create:
+            return m
+        self.con.execute(
+            "INSERT INTO media(volume_id, rel_path, file_id) VALUES(?,?,?) "
+            "ON CONFLICT(volume_id, rel_path) DO UPDATE SET file_id=excluded.file_id",
+            (row["volume_id"], self.entry_path(row), row["id"]))
+        self.con.commit()
+        return self.con.execute("SELECT * FROM media WHERE file_id=?", (row["id"],)).fetchone()
+
+    def effective_genres(self, media_id: int) -> list[str]:
+        return [r[0] for r in self.con.execute(
+            "SELECT name FROM effective_genres WHERE media_id=? ORDER BY name COLLATE NOCASE",
+            (media_id,))]
+
+    def genre_id(self, name: str) -> int:
+        name = name.strip()
+        self.con.execute("INSERT OR IGNORE INTO genres(name) VALUES(?)", (name,))
+        return self.con.execute("SELECT id FROM genres WHERE name=?", (name,)).fetchone()[0]
+
+    def set_manual_genres(self, row, names: list[str]):
+        """The user's own genre choice for one file; overrides looked-up genres."""
+        m = self.media_for_file(row, create=True)
+        with self.con:
+            self.con.execute("DELETE FROM media_genres WHERE media_id=? AND source='manual'",
+                             (m["id"],))
+            for n in names:
+                self.con.execute(
+                    "INSERT OR IGNORE INTO media_genres(media_id, genre_id, source) "
+                    "VALUES(?,?,'manual')", (m["id"], self.genre_id(n)))
+            self.con.execute("UPDATE media SET manual_genres=1 WHERE id=?", (m["id"],))
+
+    def reset_manual_genres(self, row):
+        """Forget the user's choice and go back to looked-up genres."""
+        m = self.media_for_file(row)
+        if m:
+            with self.con:
+                self.con.execute(
+                    "DELETE FROM media_genres WHERE media_id=? AND source='manual'", (m["id"],))
+                self.con.execute("UPDATE media SET manual_genres=0 WHERE id=?", (m["id"],))
 
 
 def _split_terms(text: str) -> list[str]:
