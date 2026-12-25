@@ -99,7 +99,13 @@ def scan(
             volume_id = cur.lastrowid
 
         next_id = (con.execute("SELECT COALESCE(MAX(id), 0) FROM files").fetchone()[0]) + 1
-        counts = _walk(con, volume_id, root, next_id, progress, cancelled)
+        # Genres and movie info are kept per path; re-attach them to the new rows.
+        media_paths = {r[0] for r in con.execute(
+            "SELECT rel_path FROM media WHERE volume_id=?", (volume_id,))}
+        con.execute("UPDATE media SET file_id=NULL WHERE volume_id=?", (volume_id,))
+        counts = _walk(con, volume_id, root, next_id, progress, cancelled, media_paths)
+        con.executemany("UPDATE media SET file_id=? WHERE volume_id=? AND rel_path=?",
+                        [(fid, volume_id, rp) for rp, fid in counts["media"].items()])
 
         con.execute(
             "UPDATE volumes SET file_count=?, dir_count=?, total_size=?, root_id=?, scanned_at=? "
@@ -115,8 +121,10 @@ def scan(
         con.close()
 
 
-def _walk(con, volume_id, root, next_id, progress, cancelled) -> dict:
+def _walk(con, volume_id, root, next_id, progress, cancelled, media_paths=frozenset()) -> dict:
     root_dev = os.stat(root).st_dev
+    media_names = {p.rsplit("/", 1)[-1] for p in media_paths}
+    media_found: dict[str, int] = {}
     file_rows: list[tuple] = []
     fts_rows: list[tuple] = []
 
@@ -176,6 +184,10 @@ def _walk(con, volume_id, root, next_id, progress, cancelled) -> dict:
                     ext = e[1:].lower() if len(e) > 1 else None
                     n_files += 1
                     dir_size[dir_id] += size
+                if name in media_names:
+                    rel = _clean(os.path.relpath(entry.path, root))
+                    if rel in media_paths:
+                        media_found[rel] = eid
                 file_rows.append((eid, volume_id, dir_id, name, kind, size, est.st_mtime, ext))
                 fts_rows.append((eid, name))
                 if len(file_rows) >= BATCH:
@@ -197,4 +209,4 @@ def _walk(con, volume_id, root, next_id, progress, cancelled) -> dict:
                     [(s, i) for i, s in dir_size.items()])
     if progress:
         progress(n_files + n_dirs, root)
-    return {"files": n_files, "dirs": n_dirs, "size": dir_size[root_id]}
+    return {"files": n_files, "dirs": n_dirs, "size": dir_size[root_id], "media": media_found}
